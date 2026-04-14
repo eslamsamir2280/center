@@ -50,12 +50,10 @@ router.get("/calculate", async (req, res) => {
     });
 
     allSessions.forEach((session) => {
-      // تطبيع المفتاح: إزالة المسافات الزائدة
       const tName = (session.teacherName || "").trim();
       const tPhone = (session.phone || "").trim();
       const key = `${tName}-${tPhone}`;
 
-      // محاولة المطابقة مع trim
       const matchedKey = Object.keys(reportMap).find(k => {
         const [kName, kPhone] = k.split("-");
         return kName.trim() === tName && kPhone.trim() === tPhone;
@@ -65,7 +63,6 @@ router.get("/calculate", async (req, res) => {
 
       reportMap[matchedKey].completedAllTime += Number(session.hours || 0);
 
-      // تحويل التاريخ بشكل صريح
       const rawDate = session.date;
       const sessionDate = rawDate ? new Date(rawDate) : null;
       if (!sessionDate || isNaN(sessionDate.getTime())) return;
@@ -82,7 +79,6 @@ router.get("/calculate", async (req, res) => {
 
       if (inPeriod) {
         reportMap[matchedKey].completedInPeriod += Number(session.hours || 0);
-        // تخزين التاريخ كـ ISO string صريح
         reportMap[matchedKey].sessionDates.push({
           date: sessionDate.toISOString(),
           hours: Number(session.hours || 0),
@@ -90,7 +86,6 @@ router.get("/calculate", async (req, res) => {
       }
     });
 
-    // جلب ملخص التجديدات لكل صف
     const allRenewals = await Renewal.find({});
     const renewalMap = {};
     allRenewals.forEach(r => {
@@ -116,7 +111,7 @@ router.get("/calculate", async (req, res) => {
           alreadyPaidHours,
           netDueHours: Math.max(0, row.completedInPeriod - alreadyPaidHours),
           isPaid: alreadyPaidHours >= row.completedInPeriod && row.completedInPeriod > 0,
-          renewalBreakdown: renewalMap[`${row.teacherName}-${row.clientPhone}`] || renewalMap[`${row.teacherName}-${row.clientPhone}`] || [],
+          renewalBreakdown: renewalMap[`${row.teacherName}-${row.clientPhone}`] || [],
           sessionDates: row.sessionDates.sort((a, b) => new Date(a.date) - new Date(b.date)),
         };
       })
@@ -158,7 +153,9 @@ router.get("/regions", async (req, res) => {
 // 4. تسجيل سداد راتب
 router.post("/pay", async (req, res) => {
   try {
-    const { teacherName, clientPhone, periodFrom, periodTo, dueHours, amount, notes, paymentMethod, debtAmount } = req.body;
+    const { teacherName, clientPhone, periodFrom, periodTo, dueHours, amount, notes, paymentMethod, debtAmount, financialAccount, paymentDate } = req.body;
+
+    const account = financialAccount || paymentMethod || "";
 
     const existing = await TeacherPayment.findOne({
       teacherName,
@@ -174,10 +171,14 @@ router.post("/pay", async (req, res) => {
       });
     }
 
-    const payment = new TeacherPayment(req.body);
+    const payment = new TeacherPayment({
+      ...req.body,
+      financialAccount: account,
+      accountName: account,
+      paymentDate: paymentDate || new Date()
+    });
     await payment.save();
 
-    // لو فيه سداد مديونية - نعمل receipt ونقلل المديونية من teachersDetails مباشرة
     const debtAmt = Number(debtAmount) || 0;
     if (debtAmt > 0 && clientPhone) {
       const sub = await Subscription.findOne({
@@ -187,18 +188,16 @@ router.post("/pay", async (req, res) => {
       }).sort({ createdAt: -1 });
 
       if (sub) {
-        // إنشاء سند قبض للمديونية
         const receipt = new Receipt({
           subscription: sub._id,
           phone: clientPhone,
-          paymentMethod: paymentMethod || "كاش",
+          paymentMethod: account || "كاش",
           amount: debtAmt,
           date: new Date(),
           statement: `سداد مديونية عند تصفية مستحقات أ. ${teacherName}`,
         });
         await receipt.save();
 
-        // توزيع المبلغ على teachersDetails عشان pre-save hook يحسب صح
         let remaining = debtAmt;
         for (let t of sub.teachersDetails) {
           if (remaining <= 0) break;
@@ -209,7 +208,6 @@ router.post("/pay", async (req, res) => {
             remaining -= toPay;
           }
         }
-        // pre-save hook هيحسب totalAmount و paidAmount و remainingAmount تلقائياً
         await sub.save();
       }
     }
@@ -220,7 +218,31 @@ router.post("/pay", async (req, res) => {
   }
 });
 
-// 5. حذف سداد راتب
+// 5. تعديل سداد راتب
+router.put("/:id", async (req, res) => {
+  try {
+    const { amount, financialAccount, paymentDate, notes } = req.body;
+    const account = financialAccount || "";
+    const payment = await TeacherPayment.findByIdAndUpdate(
+      req.params.id,
+      {
+        amount: Number(amount),
+        financialAccount: account,
+        accountName: account,
+        date: paymentDate || new Date(),
+        paymentDate: paymentDate || new Date(),
+        notes: notes
+      },
+      { new: true }
+    );
+    if (!payment) return res.status(404).json({ message: "السجل غير موجود" });
+    res.json(payment);
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// 6. حذف سداد راتب
 router.delete("/:id", async (req, res) => {
   try {
     const payment = await TeacherPayment.findByIdAndDelete(req.params.id);
